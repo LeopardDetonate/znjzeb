@@ -1,0 +1,591 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"use client";
+
+import { useI18n } from "@/i18n/provider";
+
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { api, type ApiCharge, type ApiMandate, type ApiPlan } from "@/lib/api";
+import { chainMandate } from "@/lib/chain";
+import { config } from "@/lib/config";
+import { mandateIsPastDue, mandatePastDueUntil, mandateStatus, type Plan } from "@/lib/payflow-core";
+// The SDK-backed contract module loads on demand, so the Stellar SDK
+// stays out of this route's first-load bundle.
+import { payflow } from "@/lib/lazy-payflow";
+import { useWallet } from "@/lib/wallet";
+import { fromStroops } from "@/lib/format";
+import { metaFor, useTokenMetas } from "@/lib/token";
+import { discountBps, discountedAmount, remainingDiscountCharges } from "@/lib/discount";
+import {
+  AddressLink,
+  Badge,
+  Empty,
+  Notice,
+  Panel,
+  SkeletonRows,
+  Stat,
+  TimeAgo,
+  TxLink,
+} from "@/components/ui";
+import { GracePeriodBadge } from "@/components/GracePeriodBadge";
+import { InfoTip } from "@/components/Tooltip";
+import dynamic from "next/dynamic";
+import { confirmTitle } from "@/lib/confirm-title";
+
+// Only rendered once the visitor asks to cancel or end the mandate.
+const ConfirmDialog = dynamic(
+  () => import("@/components/ConfirmDialog").then((m) => m.ConfirmDialog),
+  { ssr: false },
+);
+
+const PaginationControl = lazy(() =>
+  import("@/components/Pagination").then((module) => ({
+    default: module.Pagination,
+  })),
+);
+import { cursorPage, TABLE_PAGE_SIZE } from "@/lib/pagination";
+import { Money } from "@/components/Money";
+
+function MandateDetailsInner() {
+  const { t: tr, formatPeriod, formatAmount, translateMessage, formatTokenValue, formatNumber } = useI18n();
+  const searchParams = useSearchParams();
+  const idParam = searchParams?.get("id");
+  const mandateId =
+    idParam && Number.isInteger(Number(idParam)) && Number(idParam) > 0
+      ? Number(idParam)
+      : null;
+
+  const { address, networkMismatch, signXdr } = useWallet();
+
+  const [mandate, setMandate] = useState<ApiMandate | null>(null);
+  const [plan, setPlan] = useState<ApiPlan | null>(null);
+  const [charges, setCharges] = useState<ApiCharge[] | null>(null);
+  const [chargesCursor, setChargesCursor] = useState(0);
+  const [chargesUnavailable, setChargesUnavailable] = useState(false);
+  const [vaultBalance, setVaultBalance] = useState<bigint | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmEnd, setConfirmEnd] = useState(false);
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+
+  const metas = useTokenMetas(mandate ? [mandate.token || config.contracts.token] : []);
+  const tokenMeta = metaFor(metas, mandate?.token || config.contracts.token);
+  const visibleCharges = charges ? cursorPage(charges, chargesCursor) : [];
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const load = useCallback(async () => {
+    if (!mandateId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    const source = address ?? config.readSource;
+
+    try {
+      // 1. Fetch mandate from indexer or contract fallback
+      let m: ApiMandate | null = null;
+      if (api.isConfigured()) {
+        try {
+          m = await api.mandate(mandateId);
+        } catch {
+          // fallback to chain below
+        }
+      }
+      if (!m) {
+        m = await chainMandate(source, mandateId);
+      }
+      setMandate(m);
+
+      if (m) {
+        // 2. Fetch charges from indexer
+        if (api.isConfigured()) {
+          try {
+            const cRes = await api.charges(mandateId);
+            setCharges(cRes?.charges ?? null);
+            setChargesUnavailable(!cRes);
+          } catch {
+            setCharges(null);
+            setChargesUnavailable(true);
+          }
+        } else {
+          setCharges(null);
+          setChargesUnavailable(true);
+        }
+
+        // 3. Fetch plan details and subscriber vault balance
+        const [planRes, balRes] = await Promise.allSettled([
+          payflow.getPlan(source, m.plan_id),
+          payflow.vaultBalance(source, m.subscriber, m.token || config.contracts.token),
+        ]);
+
+        if (planRes.status === "fulfilled" && planRes.value) {
+          const rawPlan = planRes.value as Plan;
+          setPlan({
+            id: Number(rawPlan.id),
+            merchant: rawPlan.merchant,
+            name: rawPlan.name,
+            token: rawPlan.token,
+            amount: rawPlan.amount.toString(),
+            period: Number(rawPlan.period),
+            active: rawPlan.active ? 1 : 0,
+            ledger: 0,
+          });
+        }
+
+        if (balRes.status === "fulfilled") {
+          setVaultBalance(balRes.value);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [mandateId, address]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /** Returns whether `fn` succeeded, so a caller can decide what to do next. */
+  async function runAction(key: string, fn: () => Promise<string>): Promise<boolean> {
+    setBusy(key);
+    setError(null);
+    setDone(null);
+    try {
+      const tx = await fn();
+      setDone(tx);
+      await load();
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (!mandateId) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-2xl font-semibold tracking-tight">{tr("Mandates")}</h1>
+        <Empty
+          title={tr("No mandate specified")}
+          action={
+            <Link href="/account" className="btn-primary">{tr("Go to my account")}</Link>
+          }
+        >{tr("Please provide a mandate ID in the URL, for example:")}{" "}<code>/mandates/?id=1</code>
+        </Empty>
+      </div>
+    );
+  }
+
+  if (loading) {
+    return <SkeletonRows rows={5} label={tr("Loading mandate #{0}", { "0": mandateId })} />;
+  }
+
+  if (!mandate) {
+    return (
+      <div className="space-y-4">
+        {/* A failed read is not the same as a mandate that does not exist: say
+            what went wrong and let the reader retry instead of implying the
+            subscription was deleted. */}
+        {error && <Notice tone="error">{translateMessage(error)}</Notice>}
+        <Empty
+          title={tr("Mandate #{0} not found", { "0": mandateId })}
+          action={
+            <>
+              {error && (
+                <button type="button" className="btn-ghost" onClick={() => void load()}>
+                  {tr("Retry")}
+                </button>
+              )}
+              <Link href="/account" className="btn-primary">{tr("Go to my account")}</Link>
+            </>
+          }
+        >{error
+          ? tr("The mandate could not be loaded from the indexer or contract state. Try again.")
+          : tr("This mandate does not exist or could not be loaded from contract state.")}</Empty>
+      </div>
+    );
+  }
+
+  const status = mandateStatus(mandate.status);
+  const isSubscriber = Boolean(address && mandate.subscriber.toLowerCase() === address.toLowerCase());
+  const isMerchant = Boolean(address && mandate.merchant.toLowerCase() === address.toLowerCase());
+  const isActive = status === "Active";
+  const isPaused = status === "Paused";
+  const isTerminal = status === "Cancelled" || status === "Expired";
+  const isDue = isActive && now >= mandate.next_charge;
+
+  // Fee calculation
+  const rawAmount = BigInt(mandate.amount);
+  const feeBps = BigInt(mandate.fee_bps);
+  const feeAmount = (rawAmount * feeBps) / 10_000n;
+  const netAmount = rawAmount - feeAmount;
+
+  // Discount calculation
+  const discBps = discountBps(mandate);
+  const remDisc = remainingDiscountCharges(mandate);
+  const hasDiscount = discBps > 0 && remDisc !== null && remDisc > 0;
+  const currentAmount = hasDiscount ? discountedAmount(rawAmount, discBps) : rawAmount;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-semibold tracking-tight">{tr("Mandate #")}{mandate.id}
+            </h1>
+            <Badge status={status} />
+            {mandateIsPastDue(mandate) && <GracePeriodBadge until={mandatePastDueUntil(mandate)} />}
+          </div>
+          <p className="mt-1 text-sm text-muted">
+            {plan?.name ? (
+              <>{tr("Subscription to")}{" "}
+                <Link href={`/plans/${mandate.plan_id}`} className="text-accent hover:underline">
+                  {plan.name}
+                </Link>
+              </>
+            ) : (tr("Plan #{0}", { "0": mandate.plan_id })
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Link href="/account" className="btn-ghost text-sm">{tr("My account")}</Link>
+          <Link href="/merchant" className="btn-ghost text-sm">{tr("Merchant dashboard")}</Link>
+        </div>
+      </div>
+
+      {error && <Notice tone="error">{translateMessage(error)}</Notice>}
+      {done && (
+        <Notice tone="ok">{tr("Done. Transaction")}{" "}<TxLink hash={done} />
+        </Notice>
+      )}
+
+      {/* Primary stats */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Stat
+          label={tr("Recurring amount")}
+          value={<Money amount={currentAmount} meta={tokenMeta} digits={4} />}
+          hint={hasDiscount ?tr("Discount active ({0}% off)", { "0": discBps / 100 }) : formatPeriod(mandate.period)}
+        />
+        <Stat
+          label={tr("Charges made")}
+          value={`${mandate.charges_made} / ${mandate.max_charges > 0 ? mandate.max_charges : "∞"}`}
+          hint={
+            mandate.max_charges > 0 ? (
+              <span className="inline-flex items-center gap-1">
+                {tr("{0} left", { "0": mandate.max_charges - mandate.charges_made })}
+                <InfoTip label={tr("About the charge cap")}>
+                  {tr("The mandate ends by itself after this many charges: {0}.", { "0": formatNumber(mandate.max_charges) })}
+                </InfoTip>
+              </span>
+            ) : (
+              tr("open-ended")
+            )
+          }
+        />
+        <Stat
+          label={tr("Next charge")}
+          value={!isTerminal && mandate.next_charge > 0 ? <TimeAgo value={mandate.next_charge} /> : tr("None")}
+          hint={isDue ?tr("Due now") : !isTerminal ?tr("Scheduled") :tr("Terminal")}
+        />
+        <Stat
+          label={tr("Protocol fee")}
+          value={`${mandate.fee_bps / 100}%`}
+          hint={
+            <span className="inline-flex items-center gap-1">
+              <Money amount={feeAmount} meta={tokenMeta} digits={4} />
+              <InfoTip label={tr("About the protocol fee")}>{tr("The protocol fee comes out of the merchant's payout. It is never added to what the subscriber pays.")}</InfoTip>
+            </span>
+          }
+        />
+      </div>
+
+      {/* Mandate overview terms */}
+      <Panel title={tr("Mandate details")} subtitle={tr("Authorized agreement parameters recorded on-chain")}>
+        <div className="divide-y divide-edge text-sm">
+          <div className="flex flex-wrap items-center justify-between py-2.5">
+            <span className="text-muted">{tr("Subscriber")}</span>
+            <div className="flex items-center gap-2">
+              <AddressLink value={mandate.subscriber} />
+              {isSubscriber && (
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 text-xs text-accent">{tr("You")}</span>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between py-2.5">
+            <span className="text-muted">{tr("Merchant")}</span>
+            <div className="flex items-center gap-2">
+              <AddressLink value={mandate.merchant} />
+              {isMerchant && (
+                <span className="rounded bg-accent/15 px-1.5 py-0.5 text-xs text-accent">{tr("You")}</span>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between py-2.5">
+            <span className="text-muted">{tr("Billing period")}</span>
+            <span>{formatPeriod(mandate.period)}</span>
+          </div>
+          <div className="flex flex-wrap items-center justify-between py-2.5">
+            <span className="text-muted">{tr("Net to merchant per charge")}</span>
+            <span><Money amount={netAmount} meta={tokenMeta} digits={4} /></span>
+          </div>
+          {vaultBalance !== null && (
+            <div className="flex flex-wrap items-center justify-between py-2.5">
+              <span className="text-muted">{tr("Subscriber vault balance")}</span>
+              <span><Money amount={vaultBalance} meta={tokenMeta} /></span>
+            </div>
+          )}
+          {mandate.last_charge > 0 && (
+            <div className="flex flex-wrap items-center justify-between py-2.5">
+              <span className="text-muted">{tr("Last charge settled")}</span>
+              <span><TimeAgo value={mandate.last_charge} /></span>
+            </div>
+          )}
+        </div>
+
+        {/* Action buttons (only what the connected wallet can take) */}
+        {!isTerminal && address && (
+          <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-edge pt-4">
+            {/* Charge action (Merchant or anyone when due) */}
+            {(isMerchant || isDue) && isActive && (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy !== null || networkMismatch || !isDue}
+                onClick={() =>
+                  void runAction("charge", () => payflow.charge(address, signXdr, mandate.id))
+                }
+              >
+                {busy === "charge" ?tr("Charging…") : isDue ?tr("Charge now") :tr("Not due yet")}
+              </button>
+            )}
+
+            {/* Subscriber actions */}
+            {isSubscriber && (
+              <>
+                {isActive && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={busy !== null || networkMismatch}
+                    onClick={() =>
+                      void runAction("pause", () =>
+                        payflow.setPaused(address, signXdr, mandate.id, true),
+                      )
+                    }
+                  >
+                    {busy === "pause" ?tr("Pausing…") :tr("Pause subscription")}
+                  </button>
+                )}
+
+                {isPaused && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={busy !== null || networkMismatch}
+                    onClick={() =>
+                      void runAction("resume", () =>
+                        payflow.setPaused(address, signXdr, mandate.id, false),
+                      )
+                    }
+                  >
+                    {busy === "resume" ?tr("Resuming…") :tr("Resume subscription")}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={busy !== null || networkMismatch}
+                  onClick={() => {
+                    setError(null);
+                    setConfirmCancel(true);
+                  }}
+                >{tr("Cancel subscription")}</button>
+                <ConfirmDialog
+                  open={confirmCancel}
+                  onCancel={() => setConfirmCancel(false)}
+                  onConfirm={() =>
+                    void runAction("cancel", () => payflow.cancel(address, signXdr, mandate.id)).then(
+                      (ok) => {
+                        if (ok) setConfirmCancel(false);
+                      },
+                    )
+                  }
+                  title={confirmTitle(tr("Cancel subscription"))}
+                  confirmLabel={tr("Confirm cancellation")}
+                  cancelLabel={tr("No")}
+                  busy={busy === "cancel"}
+                  busyLabel={tr("Cancelling…")}
+                  confirmDisabled={networkMismatch}
+                  danger
+                  error={error ?? undefined}
+                >
+                  <p className="text-muted">
+                    {tr("This subscription stops billing immediately. This cannot be undone.")}
+                  </p>
+                </ConfirmDialog>
+              </>
+            )}
+
+            {/* Merchant actions */}
+            {isMerchant && !isSubscriber && (
+              <>
+                {isActive && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={busy !== null || networkMismatch}
+                    onClick={() =>
+                      void runAction("pause", () =>
+                        payflow.setPaused(address, signXdr, mandate.id, true),
+                      )
+                    }
+                  >
+                    {busy === "pause" ?tr("Pausing…") :tr("Pause mandate")}
+                  </button>
+                )}
+
+                {isPaused && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={busy !== null || networkMismatch}
+                    onClick={() =>
+                      void runAction("resume", () =>
+                        payflow.setPaused(address, signXdr, mandate.id, false),
+                      )
+                    }
+                  >
+                    {busy === "resume" ?tr("Resuming…") :tr("Resume mandate")}
+                  </button>
+                )}
+
+                {!confirmEnd ? (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={busy !== null || networkMismatch}
+                    onClick={() => setConfirmEnd(true)}
+                  >{tr("End mandate")}</button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-danger">{tr("End this mandate permanently?")}</span>
+                    {/* Secondary first, committing action last. */}
+                    <button
+                      type="button"
+                      className="btn-ghost text-xs py-1"
+                      onClick={() => setConfirmEnd(false)}
+                    >{tr("No")}</button>
+                    <button
+                      type="button"
+                      className="btn-danger text-xs py-1"
+                      disabled={busy !== null || networkMismatch}
+                      onClick={() =>
+                        void runAction("end", () =>
+                          payflow.endMandate(address, signXdr, mandate.id),
+                        ).then(() => setConfirmEnd(false))
+                      }
+                    >
+                      {busy === "end" ?tr("Ending…") :tr("Yes, end")}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </Panel>
+
+      {/* Charge history */}
+      <Panel
+        title={tr("Charge history")}
+        subtitle={tr("Individual charges settled under this mandate")}
+      >
+        {chargesUnavailable ? (
+          <Notice tone="info">{tr("Charge history requires the indexer. When running in contract-only mode, individual transaction records are not available; the on-chain counters (charges made:")}{" "}{formatNumber(mandate.charges_made)}{tr(") are shown above.")}</Notice>
+        ) : charges === null ? (
+          <SkeletonRows rows={2} label={tr("Loading charge history")} />
+        ) : charges.length === 0 ? (
+          <Empty title={tr("No charges yet")}>{tr("No charges have been settled for this mandate so far.")}</Empty>
+        ) : (
+          <>
+            <div
+              className="relative overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              role="region"
+              aria-label={tr("Charge history table")}
+              tabIndex={0}
+            >
+            <table className="w-full text-left text-sm">
+              <caption className="sr-only">{tr("Charges settled under this mandate, newest first.")}</caption>
+              <thead className="border-b border-edge text-xs uppercase text-muted">
+                <tr>
+                  <th scope="col" className="py-2 pe-4">{tr("Ledger")}</th>
+                  <th scope="col" className="py-2 px-4">{tr("Charge #")}</th>
+                  <th scope="col" className="py-2 px-4 text-right">{tr("Amount")}</th>
+                  <th scope="col" className="py-2 px-4 text-right">{tr("Fee")}</th>
+                  <th scope="col" className="py-2 ps-4">{tr("Transaction")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-edge">
+                {visibleCharges.map((c) => (
+                  <tr key={c.tx_hash} className="hover:bg-surface/50">
+                    <td className="py-3 pe-4 tabular-nums">
+                      #{c.ledger}
+                    </td>
+                    <td className="py-3 px-4 tabular-nums">
+                      #{formatNumber(c.charges_made)}
+                    </td>
+                    <td className="py-3 px-4 text-right text-end font-medium font-mono tabular-nums">
+                      <Money amount={c.amount} meta={tokenMeta} digits={4} />
+                    </td>
+                    <td className="py-3 px-4 text-right text-end text-muted font-mono tabular-nums">
+                      <Money amount={c.fee} meta={tokenMeta} digits={4} />
+                    </td>
+                    <td className="py-3 ps-4">
+                      <TxLink hash={c.tx_hash} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+            {charges.length > TABLE_PAGE_SIZE && (
+              <Suspense fallback={null}>
+                <PaginationControl
+                  cursor={chargesCursor}
+                  limit={TABLE_PAGE_SIZE}
+                  total={charges.length}
+                  onCursorChange={setChargesCursor}
+                />
+              </Suspense>
+            )}
+          </>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
+export default function MandateDetailsPage() {
+  const { t: tr } = useI18n();
+  return (
+    <Suspense fallback={<SkeletonRows rows={4} label={tr("Loading mandate")} />}>
+      <MandateDetailsInner />
+    </Suspense>
+  );
+}
